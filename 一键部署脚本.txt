@@ -1,0 +1,262 @@
+#!/bin/bash
+set -e
+
+# 日志设置
+PROJECT_DIR="/opt/ecommerce_insight_360"
+LOG_FILE="$PROJECT_DIR/logs/deploy_$(date +%Y%m%d_%H%M%S).log"
+mkdir -p "$(dirname "$LOG_FILE")"
+exec > >(tee -a "$LOG_FILE") 2>&1
+
+echo "=========================================="
+echo "  电商全链路数据洞察平台 - 一键部署"
+echo "  部署时间: $(date '+%Y-%m-%d %H:%M:%S')"
+echo "=========================================="
+
+# 错误处理函数
+handle_error() {
+    echo "错误: 在第 $1 行执行失败"
+    echo "请检查日志: $LOG_FILE"
+    exit 1
+}
+trap 'handle_error $LINENO' ERR
+
+# 1. 检查环境
+echo "[1/7] 检查部署环境..."
+
+# 检查Python3
+if ! command -v python3 &> /dev/null; then
+    echo "错误: Python3 未安装"
+    exit 1
+fi
+echo "  Python3: $(python3 --version)"
+
+# 检查pip
+if ! command -v pip3 &> /dev/null; then
+    echo "错误: pip3 未安装"
+    exit 1
+fi
+echo "  pip3: $(pip3 --version)"
+
+# 检查MySQL客户端
+if ! command -v mysql &> /dev/null; then
+    echo "警告: MySQL客户端未安装，将跳过数据库检查"
+fi
+
+# 2. 创建项目目录
+echo "[2/7] 创建项目目录..."
+
+# 检查权限并使用sudo如果必要
+if [ ! -w "$(dirname "$PROJECT_DIR")" ]; then
+    echo "  需要sudo权限创建项目目录"
+    sudo mkdir -p "$PROJECT_DIR"/{logs,data,backup}
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    sudo cp -r "$SCRIPT_DIR"/* "$PROJECT_DIR/"
+    sudo chown -R $(whoami) "$PROJECT_DIR"
+else
+    mkdir -p "$PROJECT_DIR"/{logs,data,backup}
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    cp -r "$SCRIPT_DIR"/* "$PROJECT_DIR/"
+fi
+
+cd "$PROJECT_DIR"
+echo "  项目目录: $PROJECT_DIR"
+
+# 3. 安装Python依赖
+echo "[3/7] 安装Python依赖..."
+
+if [ ! -f "requirements.txt" ]; then
+    echo "错误: requirements.txt 不存在"
+    exit 1
+fi
+
+# 可选：创建虚拟环境
+if [ ! -d "venv" ]; then
+    python3 -m venv venv
+fi
+source venv/bin/activate
+
+pip3 install -r requirements.txt --quiet
+echo "  依赖安装完成"
+
+# 4. 配置环境变量
+echo "[4/7] 配置环境变量..."
+
+# 从.env文件读取或交互式输入
+if [ -f ".env" ]; then
+    source .env
+    echo "  从.env文件加载配置"
+else
+    # 交互式输入敏感信息
+    read -p "MySQL主机 [localhost]: " input_host
+    export MYSQL_HOST=${input_host:-localhost}
+    
+    read -p "MySQL端口 [3306]: " input_port
+    export MYSQL_PORT=${input_port:-3306}
+    
+    read -p "MySQL用户名 [root]: " input_user
+    export MYSQL_USER=${input_user:-root}
+    
+    read -s -p "MySQL密码: " input_password
+    echo
+    export MYSQL_PASSWORD=${input_password:-123456}
+    
+    read -p "数据库名 [ecommerce_insight]: " input_db
+    export MYSQL_DATABASE=${input_db:-ecommerce_insight}
+    
+    # 保存到.env文件（可选）
+    cat > .env << EOF
+MYSQL_HOST=$MYSQL_HOST
+MYSQL_PORT=$MYSQL_PORT
+MYSQL_USER=$MYSQL_USER
+MYSQL_PASSWORD=$MYSQL_PASSWORD
+MYSQL_DATABASE=$MYSQL_DATABASE
+FLASK_ENV=production
+EOF
+    chmod 600 .env
+    echo "  配置已保存到 .env"
+fi
+
+export FLASK_ENV=${FLASK_ENV:-production}
+echo "  MySQL地址: $MYSQL_HOST:$MYSQL_PORT"
+echo "  数据库名: $MYSQL_DATABASE"
+
+# 5. 初始化数据库
+echo "[5/7] 初始化数据库..."
+
+# 检查数据库连接
+python3 -c "
+import pymysql
+import os
+import sys
+
+try:
+    conn = pymysql.connect(
+        host=os.environ.get('MYSQL_HOST', 'localhost'),
+        port=int(os.environ.get('MYSQL_PORT', 3306)),
+        user=os.environ.get('MYSQL_USER', 'root'),
+        password=os.environ.get('MYSQL_PASSWORD', '123456'),
+        database=os.environ.get('MYSQL_DATABASE', 'ecommerce_insight')
+    )
+    conn.close()
+    print('  数据库连接成功')
+except Exception as e:
+    print(f'  数据库连接失败: {e}')
+    sys.exit(1)
+"
+
+if [ -f "init_database.py" ]; then
+    python3 init_database.py
+    echo "  数据库初始化完成"
+else
+    echo "  警告: init_database.py 不存在，跳过初始化"
+fi
+
+# 6. 执行ETL数据导入
+echo "[6/7] 执行数据导入..."
+
+# 允许指定数据日期
+DATA_DATE=${1:-$(date -d "yesterday" '+%Y-%m-%d')}
+
+python3 -c "
+import sys
+import traceback
+sys.path.insert(0, '$PROJECT_DIR')
+try:
+    from app.services import etl_service
+    from datetime import datetime, timedelta
+    
+    data_date = '$DATA_DATE'
+    print(f'  开始执行ETL，数据日期: {data_date}')
+    
+    result = etl_service.run_etl_pipeline(data_date)
+    
+    if result.get('status') == 'success':
+        print(f'  ETL执行成功: {result.get(\"message\", \"\")}')
+        sys.exit(0)
+    else:
+        print(f'  ETL执行失败: {result}')
+        sys.exit(1)
+except ImportError as e:
+    print(f'  导入错误: {e}')
+    traceback.print_exc()
+    sys.exit(1)
+except Exception as e:
+    print(f'  ETL执行异常: {e}')
+    traceback.print_exc()
+    sys.exit(1)
+"
+
+echo "  数据导入完成"
+
+# 7. 启动服务
+echo "[7/7] 启动Flask服务..."
+
+# 检查gunicorn是否安装
+if ! command -v gunicorn &> /dev/null; then
+    echo "  安装gunicorn..."
+    pip install gunicorn
+fi
+
+# 检查端口
+if lsof -Pi :5000 -sTCP:LISTEN -t >/dev/null 2>&1; then
+    echo "  警告: 端口5000已被占用，尝试关闭已有进程..."
+    kill $(lsof -t -i:5000) 2>/dev/null || true
+    sleep 2
+fi
+
+# 检查配置文件
+if [ ! -f "gunicorn.conf.py" ]; then
+    echo "  警告: gunicorn.conf.py 不存在，使用默认配置"
+    cat > gunicorn.conf.py << EOF
+bind = '0.0.0.0:5000'
+workers = 4
+timeout = 120
+accesslog = '$PROJECT_DIR/logs/gunicorn_access.log'
+errorlog = '$PROJECT_DIR/logs/gunicorn_error.log'
+loglevel = 'info'
+EOF
+fi
+
+# 启动gunicorn
+gunicorn -c gunicorn.conf.py run:app --daemon
+echo "  gunicorn已启动"
+
+# 等待并验证服务
+MAX_RETRIES=5
+RETRY_COUNT=0
+while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
+    sleep 3
+    if curl -s http://localhost:5000/api/admin/health > /dev/null 2>&1; then
+        echo "  服务已就绪"
+        break
+    fi
+    RETRY_COUNT=$((RETRY_COUNT + 1))
+    echo "  等待服务启动... ($RETRY_COUNT/$MAX_RETRIES)"
+done
+
+# 显示结果
+if [ $RETRY_COUNT -lt $MAX_RETRIES ]; then
+    echo ""
+    echo "=========================================="
+    echo "  部署成功！"
+    echo "=========================================="
+    echo "  项目目录: $PROJECT_DIR"
+    echo "  日志文件: $LOG_FILE"
+    echo "  访问地址: http://localhost:5000"
+    echo "  Dashboard: http://localhost:5000/dashboard"
+    echo "  健康检查: http://localhost:5000/api/admin/health"
+    echo "=========================================="
+else
+    echo "=========================================="
+    echo "  警告: 服务启动验证失败"
+    echo "=========================================="
+    echo "  请检查日志:"
+    echo "  - 部署日志: $LOG_FILE"
+    echo "  - gunicorn日志: $PROJECT_DIR/logs/gunicorn_error.log"
+    echo "=========================================="
+fi
+
+# 显示最后几行日志
+echo ""
+echo "最新日志:"
+tail -n 5 "$LOG_FILE" 2>/dev/null || true
